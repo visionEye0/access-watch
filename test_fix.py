@@ -1,4 +1,4 @@
-"""Test the fixed access-watch on simulated Claude sessions, next to the installed one. Sends no alerts."""
+"""Test the fixed access-watch on simulated Claude sessions. Sends no alerts."""
 import importlib.machinery, importlib.util, json, os, pty, shutil, subprocess, sys, tempfile, time, types
 from datetime import datetime, timezone
 sys.dont_write_bytecode = True
