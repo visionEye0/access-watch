@@ -1,0 +1,571 @@
+#!/usr/bin/python3 -I
+"""Tray shield and desktop alerts for remote access: network-reachable TCP ports,
+incoming connections, logins, remote-access tools and Claude Remote Control.
+Green = nothing found, amber = worth a look, red = someone may have access.
+Ports to ignore: one per line in ~/.config/access-watch/allow
+Log: ~/.local/state/access-watch.log"""
+import glob, ipaddress, json, os, re, socket, struct, subprocess, sys, time
+from datetime import datetime
+import gi
+gi.require_version("Dbusmenu", "0.4")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Dbusmenu, GdkPixbuf, Gio, GLib
+
+HOME = os.path.expanduser("~")
+CLAUDE = os.environ.get("CLAUDE_CONFIG_DIR") or HOME + "/.claude"
+ALLOW = HOME + "/.config/access-watch/allow"
+LOG = (os.environ.get("XDG_STATE_HOME") or HOME + "/.local/state") + "/access-watch.log"
+SEEN = os.path.dirname(LOG) + "/access-watch.claude-versions"
+INTERVAL, QUIET, TEST_SECONDS = 5, 60, 12
+DESKTOP = (os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config") + "/Claude/logs/"
+DESKTOP_RECENT = 300    # seconds the shield stays red after the desktop app serves a remote request
+DESKTOP_IDLE = 0        # shield level while the app is linked but idle: 0 green, 1 amber
+GRACE = 8           # seconds a doubt about Claude must last before it is shown
+# "claude <command>" runs that are not chats, so they have no session file
+NOT_CHATS = {"accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import",
+             "install", "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop",
+             "kill", "ultrareview", "update", "upgrade", "-p", "--print", "-v", "--version", "-h", "--help"}
+OK, WARN, BAD = 0, 1, 2
+TOOLS = ("sshd", "anydesk", "teamviewer", "rustdesk", "x11vnc", "xvnc", "wayvnc",
+         "vncserver", "xrdp", "gnome-remote-de", "chrome-remote-d", "ngrok",
+         "cloudflared", "tailscaled", "zerotier-one", "tmate", "dwagent",
+         "meshagent", "nxserver", "parsec")
+COLORS = ("#2ec27e", "#f5a623", "#ed333b")
+TICK = '<path d="M7.8 12.2l3 3 5.6-6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+BANG = '<path d="M12 7v6" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.5" fill="#fff"/>'
+SHIELD = '<path d="M12 1.5 3.5 4.6v6.6c0 5.3 3.5 9.7 8.5 11.3 5-1.6 8.5-6 8.5-11.3V4.6z" fill="{}"/>'
+DISC = '<circle cx="12" cy="12" r="9.5" fill="{}"/>'
+SNI = """<node><interface name="org.kde.StatusNotifierItem">
+<property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+<property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+<property name="IconName" type="s" access="read"/><property name="IconPixmap" type="a(iiay)" access="read"/>
+<property name="Menu" type="o" access="read"/><property name="ItemIsMenu" type="b" access="read"/>
+<signal name="NewIcon"/><signal name="NewTitle"/></interface></node>"""
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def load(path):
+    try:
+        d = json.loads(read(path))
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+def picture(shape, level, size):
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+           + shape.format(COLORS[level]) + (TICK if level == OK else BANG) + "</svg>")
+    stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(svg.encode()))
+    return GdkPixbuf.Pixbuf.new_from_stream(stream, None)
+
+def argb(pb):
+    """StatusNotifierItem pixmap: (width, height, ARGB bytes)."""
+    w, h, stride, n, src = pb.get_width(), pb.get_height(), pb.get_rowstride(), pb.get_n_channels(), pb.get_pixels()
+    out = bytearray()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, *a = src[y * stride + x * n:y * stride + x * n + n]
+            out += bytes((a[0] if a else 255, r, g, b))
+    return w, h, bytes(out)
+
+def addr(text):
+    host, port = text.split(":")
+    raw = b"".join(struct.pack("=I", int(host[i:i + 8], 16)) for i in range(0, len(host), 8))
+    ip = ipaddress.ip_address(raw)
+    return getattr(ip, "ipv4_mapped", None) or ip, int(port, 16)
+
+def sockets(text):
+    """Return (reachable listening ports, [(local port, peer ip)]) from /proc/net/tcp*."""
+    listening, conns = set(), []
+    for line in text.splitlines():
+        p = line.split()
+        if len(p) < 4 or p[3] not in ("0A", "01"):
+            continue
+        ip, port = addr(p[1])
+        if p[3] == "01":
+            conns.append((port, addr(p[2])[0]))
+        elif not ip.is_loopback:
+            listening.add(port)
+    return listening, conns
+
+def owner(port):
+    m = re.search(r'\(\("([^"]+)",pid=(\d+)', run("ss", "-Htlnp", f"sport = :{port}"))
+    return f"{m[1]} (pid {m[2]})" if m else "the system or another user"
+
+def own_ips():
+    try:
+        return {ipaddress.ip_address(a["local"]) for i in json.loads(run("ip", "-j", "addr"))
+                for a in i.get("addr_info", []) if "local" in a}
+    except ValueError:
+        return set()
+
+def login_list():
+    out = []
+    try:
+        sessions = json.loads(run("loginctl", "list-sessions", "--json=short") or "[]")
+    except ValueError:
+        return out
+    for s in sessions:
+        d = dict(l.split("=", 1) for l in run("loginctl", "show-session", str(s["session"]),
+                 "-p", "Name", "-p", "Class", "-p", "Remote", "-p", "RemoteHost").splitlines() if "=" in l)
+        if d.get("Class", "") in ("user", "user-early", "user-light", "user-early-light", "user-incomplete"):
+            out.append((str(s["session"]), d.get("Name", "?"), d.get("Remote") == "yes", d.get("RemoteHost", "")))
+    return out
+
+def processes():
+    """Return (remote-access tools, Claude pids started with Remote Control, my open Claude chats,
+    pid of my Claude desktop app or None)."""
+    tools, flagged, open_chats, desktop = {}, set(), set(), None
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        comm = read(f"/proc/{pid}/comm").strip()
+        if comm.lower().startswith(TOOLS):
+            tools[comm] = pid
+        elif comm.startswith("claude"):
+            argv = read(f"/proc/{pid}/cmdline").split("\0")
+            if comm == "claude-desktop":
+                try:        # the main process is the one without --type=
+                    if "--type=" not in " ".join(argv) and os.stat(f"/proc/{pid}").st_uid == os.getuid():
+                        desktop = int(pid)
+                except OSError:
+                    pass
+                continue
+            if argv[1:2] in (["remote-control"], ["rc"]) or any(
+                    a.split("=")[0] in ("--remote-control", "--rc") for a in argv[1:]):
+                flagged.add(int(pid))
+            elif os.path.basename(argv[0]) == "claude" and not NOT_CHATS & {argv[1] if len(argv) > 1 else "",
+                    *(a for a in argv[1:] if a in ("-p", "--print"))}:
+                try:
+                    mine = os.stat(f"/proc/{pid}").st_uid == os.getuid()
+                except OSError:
+                    continue
+                stat = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+                if mine and len(stat) > 4 and stat[4] != "0":       # has a terminal
+                    open_chats.add(int(pid))
+    return tools, flagged, open_chats, desktop
+
+def started(pid):
+    """Unix time a process started, or None."""
+    stat = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+    boot = re.search(r"^btime (\d+)", read("/proc/stat"), re.M)
+    return int(boot[1]) + int(stat[19]) / os.sysconf("SC_CLK_TCK") if boot and len(stat) > 19 else None
+
+class DesktopApp:
+    """Follows the Claude desktop app's logs for remote access since the app was started.
+    Undocumented app internals, so anything unrecognised is amber, never green."""
+    LINE = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\S* \[\w+\] (.*)")
+    SERVE = re.compile(r"state \S+ \u2192 (\w+)")
+    BRIDGE = re.compile(r"\[remote-control\] bridge_state: (\w+)")
+    TOOLS = "[remote-tools-device] "
+    SERVE_OFF = {"off", "gate_off", "third_party", "org_denied", "auto_rc_off", "signed_out",
+                 "entitlement_off", "managed_off", "no_folders"}
+    BRIDGE_OFF = {"failed", "policy_disabled", "disconnected", "disabled", "off"}
+    ROUTINE = {"get_device_info"}       # the computer's name and details, also asked for by the app's own upkeep
+
+    def __init__(self, pid):
+        self.pid, self.since = pid, started(pid) or 0
+        self.files = {}                 # name: [inode, offset, unfinished line]
+        self.serve = self.bridge = None
+        self.linked, self.served = False, {}
+
+    def lines(self, name):
+        try:
+            with open(DESKTOP + name, "rb") as f:
+                st = os.fstat(f.fileno())
+                inode, offset, tail = self.files.get(name, (st.st_ino, 0, b""))
+                if inode != st.st_ino or st.st_size < offset:       # the app started a new log
+                    offset, tail = 0, b""
+                f.seek(offset)
+                data = f.read()
+        except OSError:
+            return None
+        *whole, rest = (tail + data).split(b"\n")
+        self.files[name] = (st.st_ino, offset + len(data), rest)
+        out = []
+        for raw in whole:
+            m = self.LINE.match(raw.decode(errors="replace"))
+            if m:
+                when = time.mktime(time.strptime(m[1], "%Y-%m-%d %H:%M:%S"))
+                if when >= self.since - 5:
+                    out.append((when, m[2]))
+        return out
+
+    def update(self, now):
+        """Return ([(key, level, menu text)], link description)."""
+        rc, main = self.lines("remote-control.log"), self.lines("main.log")
+        for _, text in rc or ():
+            if m := self.SERVE.match(text):
+                self.serve = m[1]
+        for when, text in main or ():
+            if m := self.BRIDGE.match(text):
+                self.bridge = m[1]
+            elif text.startswith(self.TOOLS):
+                text = text[len(self.TOOLS):]
+                if text == "authenticated":
+                    self.linked = True
+                elif text == "close" or text.startswith("reconnect #"):
+                    self.linked = False
+                elif text.startswith("served ") and (tool := text.split()[1]) not in self.ROUTINE:
+                    self.served[tool] = when
+        self.served = {t: w for t, w in self.served.items() if now - w < DESKTOP_RECENT}
+        out, settled = [], now - self.since > 60
+        if self.serve == "serving":
+            out.append(("serve", BAD, "Claude desktop: folders are shared by Remote Control"))
+        elif rc is None or main is None or (self.serve is None and settled):
+            out.append(("logs", WARN, "Claude desktop can't be checked for remote access"))
+        elif self.serve not in self.SERVE_OFF and settled:
+            out.append(("serve", WARN, f"Claude desktop: Remote Control is \"{self.serve}\""))
+        if self.bridge and self.bridge not in self.BRIDGE_OFF:
+            out.append(("bridge", WARN, "Claude desktop: a Code session used Remote Control, can't confirm it's off"))
+        if self.served:
+            out.append(("served", BAD, "Claude desktop: remote request just handled (" + ", ".join(sorted(self.served)) + ")"))
+        elif self.linked and DESKTOP_IDLE:
+            out.append(("link", DESKTOP_IDLE, "Claude desktop is linked for remote requests"))
+        return out, "Linked, idle" if self.linked else "Not linked"
+
+class ClaudeChat:
+    """Follows one session's log for signs that Remote Control was switched on.
+    Undocumented Claude Code internals, so an update could change them."""
+    HINTS = (b"remote_session_change", b"bridge-session", b"/remote-control", b"/rc<",
+             b"Remote Control disconnected")
+    COMMAND = re.compile(r"\s*<command-name>/(remote-control|rc)</command-name>")
+    GONE = re.compile(r"\s*<local-command-stdout>Remote Control disconnected")
+
+    def __init__(self, session, started):
+        self.session, self.started = session, started
+        self.path, self.offset, self.tail, self.on, self.fresh = None, 0, b"", False, False
+
+    def update(self):
+        if not self.path:
+            found = glob.glob(f"{glob.escape(CLAUDE)}/projects/*/{glob.escape(self.session)}.jsonl")
+            if not found:
+                return self.on
+            self.path = found[0]
+        try:
+            if os.path.getsize(self.path) == self.offset:
+                return self.on
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError:
+            return self.on
+        self.offset += len(data)
+        *lines, self.tail = (self.tail + data).split(b"\n")
+        for line in lines:
+            if self.fresh and not any(h in line for h in self.HINTS):
+                continue
+            try:
+                self.record(json.loads(line))
+            except (ValueError, AttributeError, TypeError):
+                pass
+        return self.on
+
+    def record(self, d):
+        if not self.fresh:          # skip history from before this process started (resumed chats)
+            stamp = d.get("timestamp")
+            if not stamp or datetime.fromisoformat(stamp).timestamp() < self.started - 5:
+                return
+            self.fresh = True
+        extra = d.get("attachment")
+        if isinstance(extra, dict) and extra.get("type") == "remote_session_change":
+            self.on = bool(extra.get("url"))
+        elif d.get("type") == "bridge-session":
+            self.on = True
+        else:
+            message = d.get("message")
+            text = message.get("content") if isinstance(message, dict) else d.get("content")
+            if isinstance(text, str) and self.COMMAND.match(text):
+                self.on = True
+            elif isinstance(text, str) and self.GONE.match(text):
+                self.on = False
+
+def remote_chats(chats, flagged, open_chats=(), doubts=None, versions=None):
+    """Return ({pid: folder} using Remote Control, {pid: reason} that cannot be confirmed as off).
+    doubts remembers when each doubt began; versions collects the Claude versions in use."""
+    found, live, doubtful, linked_sessions = {}, set(), {}, set()
+    doubts = {} if doubts is None else doubts
+    for path in glob.glob(glob.escape(CLAUDE) + "/sessions/*.json"):
+        d = load(path)
+        pid, session = d.get("pid"), d.get("sessionId")
+        if not isinstance(pid, int) or not isinstance(session, str):
+            continue
+        stat = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+        if not stat or (str(d.get("procStart", "")).isdigit() and d["procStart"] != stat[19]):
+            continue
+        live.add((pid, session))
+        chat = chats.setdefault((pid, session), ClaudeChat(session, (d.get("startedAt") or 0) / 1000))
+        if versions is not None and isinstance(d.get("version"), str):
+            versions.add(d["version"])
+        # The session file holds the live link, and is null once disconnected, so it comes first.
+        # The chat log lags behind: use it alone if that field is missing, else only to raise doubts.
+        logged = chat.update()
+        linked = any(v for k, v in d.items() if "bridge" in k.lower() or "remotecontrol" in k.lower())
+        folder = os.path.basename(str(d.get("cwd", ""))) or "unknown folder"
+        if linked or pid in flagged or (logged and "bridgeSessionId" not in d):
+            found[pid] = folder
+            linked_sessions.add(session)
+        elif logged:
+            doubtful[pid] = (session, f"Claude in {folder}: can't confirm Remote Control is off")
+    # Two windows can share one chat log; the connected one explains what the log says.
+    doubtful = {pid: why for pid, (session, why) in doubtful.items() if session not in linked_sessions}
+    for pid in set(open_chats) - {p for p, _ in live} - flagged:
+        doubtful[pid] = f"Claude (pid {pid}) can't be checked for Remote Control"
+    now = time.monotonic()
+    for pid in set(doubts) - set(doubtful):
+        del doubts[pid]
+    unsure = {pid: why for pid, why in doubtful.items() if now - doubts.setdefault(pid, now) >= GRACE}
+    for key in set(chats) - live:
+        del chats[key]
+    for pid in flagged - found.keys():
+        found[pid] = "unknown folder"
+    return found, unsure
+
+def new_versions(current, known):
+    """Return Claude versions not seen before and remember them. The first run only remembers."""
+    first = not os.path.exists(SEEN)
+    known.update(read(SEEN).split())
+    new = current - known
+    if new:
+        known.update(new)
+        try:
+            with open(SEEN, "a") as f:
+                f.write("".join(v + "\n" for v in sorted(new)))
+        except OSError as e:
+            print("cannot save Claude version:", e, file=sys.stderr, flush=True)
+    return set() if first else new
+
+def alert(title, body):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%F %T ") + title + ": " + body.replace("\n", " ") + "\n")
+    r = subprocess.run(["notify-send", "-u", "critical", "-a", "Access Watch",
+                        "-i", "security-high", title, body], capture_output=True, text=True)
+    if r.returncode:
+        print("notify-send failed:", r.stderr.strip(), file=sys.stderr, flush=True)
+
+class Watch:
+    HEADLINES = ("You're protected", "Worth a look", "Someone may have access")
+    LAYOUT = (("Remote access", ("claude", "desktop", "logins", "tools")),
+              ("Network", ("ports", "incoming", "firewall")), ("This laptop", ("users",)))
+    MAX_ISSUES = 4
+
+    def __init__(self):
+        self.last, self.first, self.level = {}, True, OK
+        self.owners, self.session_ids, self.sessions, self.chats = {}, None, [], {}
+        self.doubts, self.versions = {}, set()
+        self.desktop = None
+        self.test = None
+        self.pixmaps = [[argb(picture(SHIELD, l, s)) for s in (24, 48)] for l in (OK, WARN, BAD)]
+        self.dots = [bytes(picture(DISC, l, 32).save_to_bufferv("png", [], [])[1]) for l in (OK, WARN, BAD)]
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.build_menu()
+        self.bus.register_object("/StatusNotifierItem", Gio.DBusNodeInfo.new_for_xml(SNI).interfaces[0],
+                                 None, self.get_property, None)
+        Gio.bus_watch_name_on_connection(self.bus, "org.kde.StatusNotifierWatcher",
+                                         Gio.BusNameWatcherFlags.NONE, self.register, None)
+        self.tick()
+        GLib.timeout_add_seconds(INTERVAL, self.tick)
+
+    def build_menu(self):
+        root, self.rows, self.shown = Dbusmenu.Menuitem.new(), {}, {}
+        def item(label, action=None, parent=root):
+            i = Dbusmenu.Menuitem.new()
+            i.property_set("label", label)
+            if action:
+                i.connect("item-activated", lambda *_: action())
+            parent.child_append(i)
+            return i
+        def section(title=""):
+            i = item(title)
+            i.property_set("type", "separator")
+        self.rows["headline"] = item("Checking...")
+        for n in range(self.MAX_ISSUES):
+            self.rows[f"issue{n}"] = item("")
+            self.rows[f"issue{n}"].property_set_bool("visible", False)
+        for title, names in self.LAYOUT:
+            section(title)
+            for name in names:
+                self.rows[name] = item("...")
+        section()
+        self.test_item = item("Run live test", self.start_test)
+        more = item("More")
+        more.property_set("children-display", "submenu")
+        item("Open alert log", lambda: subprocess.Popen(["xdg-open", LOG]), more)
+        item("Quit until next login", self.loop.quit, more)
+        self.rows["checked"] = item("", None, more)
+        self.menu = Dbusmenu.Server.new("/Menu")
+        self.menu.set_root(root)
+
+    def get_property(self, _c, _s, _p, _i, name):
+        return {"Category": lambda: GLib.Variant("s", "SystemServices"), "Id": lambda: GLib.Variant("s", "access-watch"),
+                "Title": lambda: GLib.Variant("s", "Access Watch: " + self.HEADLINES[self.level]),
+                "ItemIsMenu": lambda: GLib.Variant("b", True), "Status": lambda: GLib.Variant("s", "Active"),
+                "IconName": lambda: GLib.Variant("s", ""), "Menu": lambda: GLib.Variant("o", "/Menu"),
+                "IconPixmap": lambda: GLib.Variant("a(iiay)", self.pixmaps[self.level])}[name]()
+
+    def register(self, bus, *_):
+        bus.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+                 "RegisterStatusNotifierItem", GLib.Variant("(s)", ("/StatusNotifierItem",)),
+                 None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+    def show(self, name, text, level=None):
+        old = self.shown.get(name)
+        if old == (text, level):
+            return
+        row = self.rows[name]
+        row.property_set("label", text.replace("_", "__"))
+        if level is not None and (not old or old[1] != level):
+            row.property_set_variant("icon-data", GLib.Variant("ay", self.dots[level]))
+        self.shown[name] = (text, level)
+
+    def start_test(self):
+        if self.test:
+            return
+        self.test = socket.socket()
+        self.test.bind(("0.0.0.0", 0))
+        self.test.listen(1)
+        self.test_item.property_set("label", f"Testing on port {self.test.getsockname()[1]}...")
+        self.test_item.property_set_bool("enabled", False)
+        GLib.timeout_add(200, lambda: self.tick() and False)
+        GLib.timeout_add_seconds(TEST_SECONDS, self.end_test)
+
+    def end_test(self):
+        self.test.close()
+        self.test = None
+        self.test_item.property_set("label", "Run live test")
+        self.test_item.property_set_bool("enabled", True)
+        self.tick()
+        return False
+
+    def tick(self):
+        try:
+            self.check()
+        except Exception as e:
+            print("check failed:", repr(e), file=sys.stderr, flush=True)
+            self.show("headline", "Check failed, protection unknown", WARN)
+            self.set_level(WARN)
+        return True
+
+    def check(self):
+        issues, info = {}, {}        # key: (level, short menu text, alert title, alert body)
+        skip = {int(l) for l in read(ALLOW).split() if l.isdigit()}
+        listening, conns = sockets(read("/proc/net/tcp") + read("/proc/net/tcp6"))
+        listening -= skip
+        test_port = self.test.getsockname()[1] if self.test else None
+        self.owners = {p: self.owners.get(p) or owner(p) for p in listening}
+        for p, who in sorted(self.owners.items()):
+            testing = p == test_port
+            issues[f"port:{p}"] = (WARN, f"Port {p} opened by " + ("the live test" if testing else who),
+                "Network port opened", f"Port {p} can now be reached from the network.\nOpened by: {who}"
+                + ("\nThis is the live test. It closes by itself." if testing else ""))
+        peers = {(ip, p) for p, ip in conns if p in listening and not ip.is_loopback}
+        if peers:
+            mine = own_ips()
+            peers = {x for x in peers if x[0] not in mine}
+        for ip, p in peers:
+            issues[f"in:{ip}:{p}"] = (BAD, f"{ip} is connected to port {p}", "Incoming connection",
+                                      f"{ip} is connected to port {p} on this laptop.")
+
+        try:
+            ids = sorted(os.listdir("/run/systemd/sessions"))
+        except OSError:
+            ids = None
+        if ids is None or ids != self.session_ids:
+            self.sessions, self.session_ids = login_list(), ids
+        for sid, name, remote, host in self.sessions:
+            if remote:
+                host = host or "an unknown address"
+                issues[f"remote:{sid}"] = (BAD, f"{name} is logged in from {host}", "REMOTE LOGIN",
+                                           f"{name} logged in from {host}.")
+            else:
+                info[f"local:{sid}"] = (OK, "", "New login on this laptop", f"{name} logged in.")
+
+        tools, flagged, open_chats, desktop_pid = processes()
+        for name, pid in tools.items():
+            issues[f"tool:{name}"] = (BAD, f"{name} is running", "Remote access tool running",
+                                      f"{name} (pid {pid}) is running.")
+        versions = set()
+        chats, unsure = remote_chats(self.chats, flagged, open_chats, self.doubts, versions)
+        for pid, why in unsure.items():
+            issues[f"doubt:{pid}"] = (WARN, why, "Can't confirm Claude Remote Control is off", why + ".\n"
+                "Type /remote-control there to check. If this keeps happening, a Claude update may have "
+                "changed how it records Remote Control.")
+        if desktop_pid is None:
+            self.desktop = None
+        elif self.desktop is None or self.desktop.pid != desktop_pid:
+            self.desktop = DesktopApp(desktop_pid)
+            self.desktop_version = run("dpkg-query", "-W", "-f", "${Version}", "claude-desktop").strip()
+        desk, link = self.desktop.update(time.time()) if self.desktop else ([], "Not running")
+        for key, lvl, text in desk:
+            issues[f"desktop:{key}"] = (lvl, text, "Claude desktop: remote access", text + ".\nClose the app to cut it off.")
+        if self.desktop and self.desktop_version:
+            versions.add("desktop-" + self.desktop_version)
+        worst = max((lvl for _, lvl, _ in desk), default=OK)
+        self.show("desktop", "Claude desktop:  " + ("Remote access ON" if worst == BAD else "Worth a look" if worst else link),
+                  worst or (WARN if link.startswith("Linked") else OK))
+        for v in sorted(new_versions(versions, self.versions)):
+            alert("New Claude version", f"Version {v} is new to Access Watch. Connect Remote Control once and "
+                  "check that the shield turns red, then disconnect and check that it turns green.")
+        for pid, folder in chats.items():
+            issues[f"rc:{pid}"] = (BAD, f"Claude in {folder}: type /rc there to disconnect",
+                "Claude Remote Control is ON", f"The Claude session in {folder} can be controlled by anyone signed in "
+                "to this Claude account.\nTo stop it, type /rc there and disconnect, or close that session.")
+        startup = load(CLAUDE + "/settings.json").get("remoteControlAtStartup") is True
+        if startup:
+            issues["rcset"] = (WARN, "Remote Control starts with every new Claude session",
+                "Claude Remote Control turned on", "New Claude sessions will connect to it. Change this in /config.")
+
+        self.display(issues, peers, tools, chats, startup, unsure)
+        now = time.monotonic()
+        for key, (_, _, title, body) in {**issues, **info}.items():
+            if (key not in self.last or now - self.last[key] > QUIET) and not (self.first and key in info):
+                alert(title, body)
+            self.last[key] = now
+        self.first = False
+
+    def display(self, issues, peers, tools, chats, startup, unsure):
+        ranked = sorted(issues.values(), key=lambda i: -i[0])
+        level = ranked[0][0] if ranked else OK
+        self.show("headline", self.HEADLINES[level], level)
+        for n in range(self.MAX_ISSUES):
+            name, text = f"issue{n}", ranked[n][1] if n < len(ranked) else ""
+            if n == self.MAX_ISSUES - 1 and len(ranked) > self.MAX_ISSUES:
+                text = f"and {len(ranked) - n} more, see the alert log"
+            if text:
+                self.show(name, "    " + text)
+            if self.rows[name].property_get_bool("visible") != bool(text):
+                self.rows[name].property_set_bool("visible", bool(text))
+        remote = sorted({n for _, n, r, _ in self.sessions if r})
+        fw = re.search(r"^ENABLED=(\w+)", read("/etc/ufw/ufw.conf"), re.M)
+        fw = {"yes": "On", "no": "Off"}.get(fw[1].lower() if fw else "", "Unknown")
+        self.show("claude", "Claude Remote Control:  " + ("ON" if chats else "Can't confirm" if unsure
+                  else "Starts automatically" if startup else "Off"),
+                  BAD if chats else WARN if unsure or startup else OK)
+        self.show("logins", "Remote logins:  " + (", ".join(remote) or "None"), BAD if remote else OK)
+        self.show("tools", "Remote access apps:  " + (", ".join(sorted(tools)) or "None"), BAD if tools else OK)
+        self.show("ports", "Open ports:  " + (", ".join(map(str, sorted(self.owners))) or "None"), WARN if self.owners else OK)
+        self.show("incoming", "Incoming connections:  " + (str(len(peers)) if peers else "None"), BAD if peers else OK)
+        self.show("firewall", "Firewall:  " + fw, OK if fw == "On" else WARN)
+        self.show("users", "Signed in:  " + (", ".join(sorted({n for _, n, r, _ in self.sessions if not r})) or "Unknown"), OK)
+        self.show("checked", "Last checked " + time.strftime("%H:%M:%S"))
+        self.set_level(level)
+
+    def set_level(self, level):
+        if level != self.level:
+            self.level = level
+            for signal in ("NewIcon", "NewTitle"):
+                self.bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", signal, None)
+
+if __name__ == "__main__":
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    open(LOG, "a").close()
+    Watch().loop.run()
